@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { tracker, call } from "./grpc.js";
 import { accessTokenFor } from "./identity-token.js";
 import { checkPat } from "./pat.js";
+import { z } from "zod";
 
 // Who is calling, for this one request.
 interface Ctx {
@@ -42,37 +43,299 @@ async function trackerCall(ctx: Ctx, method: string, request: object) {
 }
 
 // Build a server with its tools. Done per request, so each tool knows who is calling.
+// ---------- shared pieces ----------
+
+const STATES = ["BACKLOG", "TODO", "IN_PROGRESS", "IN_REVIEW", "BLOCKED", "DONE", "CANCELLED"] as const;
+const PRIORITIES = ["URGENT", "HIGH", "MEDIUM", "LOW"] as const;
+const TYPES = ["FEATURE", "BUG", "CHORE", "DOCS"] as const;
+const TASK_KEY = z.string().regex(/^[A-Z]{2,10}-[0-9]+$/, "A task key looks like CHK-142");
+const PROJECT_KEY = z.string().regex(/^[A-Z]{2,10}$/, "A project key looks like CHK");
+const UUID = z.string().uuid();
+
+// The contract names look like TASK_STATE_IN_REVIEW. People should see IN_REVIEW.
+const strip = (value: string | undefined, prefix: string) =>
+  value && value.startsWith(prefix) ? value.slice(prefix.length) : value ?? "";
+
+const iso = (t: any) => (t && t.seconds ? new Date(Number(t.seconds) * 1000).toISOString() : undefined);
+const day = (t: any) => iso(t)?.slice(0, 10);
+
+function safeJson(text: string) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+// The short form of a task, used in lists.
+const shape = (t: any) => ({
+  key: t.task_key,
+  title: t.title,
+  state: strip(t.state, "TASK_STATE_"),
+  priority: strip(t.priority, "PRIORITY_"),
+  type: strip(t.type, "TASK_TYPE_"),
+  assignee: t.assignee?.full_name || undefined,
+  assignee_id: t.assignee_id || undefined,
+  due: day(t.due_date),
+});
+
+// ---------- the server and its tools ----------
+
 function buildServer(ctx: Ctx): McpServer {
   const server = new McpServer({ name: "img-forge", version: "0.1.0" });
 
-  server.registerTool(
-    "list_projects",
-    {
-      title: "List projects",
-      description: "List the IMG Forge projects you can see, with key, name, status and lead.",
-    },
-    async () => {
+  // One helper registers every tool the same way:
+  // check the scope, run the work, and turn any error into a readable message.
+  const add = (
+    name: string,
+    description: string,
+    scope: string,
+    inputSchema: any,
+    run: (args: any) => Promise<unknown>
+  ) =>
+    server.registerTool(name, { title: name, description, inputSchema }, async (args: any) => {
       try {
-        need(ctx, "tasks:read");
-        const res: any = await trackerCall(ctx, "ListProjects", {});
-        return ok(
-          res.projects.map((p: any) => ({
-            key: p.key,
-            name: p.name,
-            status: p.status,
-            lead: p.lead?.full_name,
-            repo: p.github_repo || undefined,
-          }))
-        );
+        need(ctx, scope);
+        return ok(await run(args));
       } catch (err) {
         return fail(explain(err));
       }
+    });
+
+  // ---- read tools (need tasks:read) ----
+
+  add("list_projects", "List the IMG Forge projects you can see.", "tasks:read", {}, async () => {
+    const r: any = await trackerCall(ctx, "ListProjects", {});
+    return r.projects.map((p: any) => ({
+      key: p.key,
+      name: p.name,
+      status: p.status,
+      lead: p.lead?.full_name,
+      repo: p.github_repo || undefined,
+    }));
+  });
+
+  add(
+    "list_members",
+    "List the members of a project with their ids and roles. Use this to find someone's id before handing off a task.",
+    "tasks:read",
+    { project: PROJECT_KEY },
+    async (a) => {
+      const r: any = await trackerCall(ctx, "ListProjectMembers", { project_key: a.project });
+      return r.members.map((m: any) => ({
+        id: m.member_id,
+        name: m.member?.full_name,
+        role: strip(m.role, "PROJECT_ROLE_"),
+      }));
+    }
+  );
+
+  add(
+    "list_tasks",
+    "List tasks, optionally for one project, in one state, or for one assignee.",
+    "tasks:read",
+    {
+      project: PROJECT_KEY.optional().describe("Project key such as CHK"),
+      state: z.enum(STATES).optional(),
+      assignee_id: UUID.optional().describe("Member id of the assignee"),
+    },
+    async (a) => {
+      const r: any = await trackerCall(ctx, "ListTasks", {
+        project_key: a.project ?? "",
+        assignee_id: a.assignee_id ?? "",
+        ...(a.state ? { state: `TASK_STATE_${a.state}` } : {}),
+      });
+      return { tasks: r.tasks.map(shape), more_available: Boolean(r.next_page_token) };
+    }
+  );
+
+  add(
+    "my_tasks",
+    "List the tasks assigned to me, optionally only those in one state.",
+    "tasks:read",
+    { state: z.enum(STATES).optional() },
+    async (a) => {
+      const r: any = await trackerCall(ctx, "ListTasks", {
+        mine_only: true,
+        ...(a.state ? { state: `TASK_STATE_${a.state}` } : {}),
+      });
+      return { tasks: r.tasks.map(shape), more_available: Boolean(r.next_page_token) };
+    }
+  );
+
+  add(
+    "get_task",
+    "Get one task in full: description, acceptance criteria, comments, timeline and pull request.",
+    "tasks:read",
+    { task_key: TASK_KEY },
+    async (a) => {
+      const r: any = await trackerCall(ctx, "GetTask", { task_key: a.task_key });
+      return {
+        ...shape(r.task),
+        description: r.task.description || undefined,
+        acceptance_criteria: r.task.acceptance_criteria || undefined,
+        pull_request: r.pull_request_url || undefined,
+        comments: r.comments.map((c: any) => ({
+          author: c.author?.full_name,
+          visibility: strip(c.visibility, "VISIBILITY_"),
+          text: c.body_md,
+          at: iso(c.created_at),
+        })),
+        timeline: r.timeline.map((e: any) => ({
+          kind: e.kind,
+          at: iso(e.created_at),
+          details: safeJson(e.payload_json),
+        })),
+      };
+    }
+  );
+
+  add(
+    "search",
+    "Search tasks by words in the title or description, or by task key.",
+    "tasks:read",
+    { query: z.string().min(1).max(100), project: PROJECT_KEY.optional() },
+    async (a) => {
+      const r: any = await trackerCall(ctx, "SearchTasks", {
+        query: a.query,
+        project_key: a.project ?? "",
+      });
+      return r.tasks.map(shape);
+    }
+  );
+
+  // ---- write tools (need tasks:write) ----
+
+  add(
+    "create_task",
+    "Create a task in a project. It starts in Backlog with no assignee.",
+    "tasks:write",
+    {
+      project: PROJECT_KEY,
+      title: z.string().min(1).max(255),
+      type: z.enum(TYPES),
+      priority: z.enum(PRIORITIES).optional(),
+      description: z.string().max(20000).optional(),
+      acceptance_criteria: z.string().max(20000).optional().describe("What must be true for the task to count as done"),
+    },
+    async (a) => {
+      const t: any = await trackerCall(ctx, "CreateTask", {
+        project_key: a.project,
+        title: a.title,
+        type: `TASK_TYPE_${a.type}`,
+        description: a.description ?? "",
+        acceptance_criteria: a.acceptance_criteria ?? "",
+        ...(a.priority ? { priority: `PRIORITY_${a.priority}` } : {}),
+      });
+      return shape(t);
+    }
+  );
+
+  add(
+    "update_task",
+    "Change a task's state, priority, title, description, acceptance criteria or assignee. Only the fields you give are changed. To hand a task to a developer with a note, use handoff instead.",
+    "tasks:write",
+    {
+      task_key: TASK_KEY,
+      state: z.enum(STATES).optional(),
+      priority: z.enum(PRIORITIES).optional(),
+      title: z.string().min(1).max(255).optional(),
+      description: z.string().max(20000).optional(),
+      acceptance_criteria: z.string().max(20000).optional(),
+      assignee_id: UUID.optional(),
+    },
+    async (a) => {
+      const mask: string[] = [];
+      const task: any = {};
+      if (a.state) { mask.push("state"); task.state = `TASK_STATE_${a.state}`; }
+      if (a.priority) { mask.push("priority"); task.priority = `PRIORITY_${a.priority}`; }
+      if (a.title) { mask.push("title"); task.title = a.title; }
+      if (a.description !== undefined) { mask.push("description"); task.description = a.description; }
+      if (a.acceptance_criteria !== undefined) { mask.push("acceptance_criteria"); task.acceptance_criteria = a.acceptance_criteria; }
+      if (a.assignee_id) { mask.push("assignee_id"); task.assignee_id = a.assignee_id; }
+      if (mask.length === 0) throw new Error("Nothing to change. Give at least one field to update.");
+      const t: any = await trackerCall(ctx, "UpdateTask", { task_key: a.task_key, update_mask: mask, task });
+      return shape(t);
+    }
+  );
+
+  add(
+    "add_comment",
+    "Add a comment to a task. Public comments are seen by everyone on the project, internal ones only by mentors and admins.",
+    "tasks:write",
+    {
+      task_key: TASK_KEY,
+      text: z.string().min(1).max(10000).describe("The comment, in Markdown"),
+      visibility: z.enum(["PUBLIC", "INTERNAL"]).default("PUBLIC"),
+    },
+    async (a) => {
+      const c: any = await trackerCall(ctx, "AddComment", {
+        task_key: a.task_key,
+        body_md: a.text,
+        visibility: `VISIBILITY_${a.visibility}`,
+      });
+      return { added: true, visibility: strip(c.visibility, "VISIBILITY_"), at: iso(c.created_at) };
+    }
+  );
+
+  add(
+    "handoff",
+    "Assign a task to a developer and record a note for them. The developer must be on the project. Use list_members to find their id.",
+    "tasks:write",
+    {
+      task_key: TASK_KEY,
+      developer_id: UUID.describe("Member id of the developer"),
+      note: z.string().min(1).max(5000).describe("What the developer needs to know to start"),
+    },
+    async (a) => {
+      const t: any = await trackerCall(ctx, "Handoff", {
+        task_key: a.task_key,
+        to_member_id: a.developer_id,
+        note: a.note,
+      });
+      return shape(t);
+    }
+  );
+
+  // ---- the review_task prompt ----
+
+  server.registerPrompt(
+    "review_task",
+    {
+      title: "Review a task",
+      description:
+        "Gather a task, its pull request and its acceptance criteria, so you can judge whether the work is ready.",
+      argsSchema: { task_key: TASK_KEY },
+    },
+    async ({ task_key }: any) => {
+      need(ctx, "tasks:read");
+      const r: any = await trackerCall(ctx, "GetTask", { task_key });
+      const t = r.task;
+      const text = [
+        `Please review task ${t.task_key}: ${t.title}`,
+        `State: ${strip(t.state, "TASK_STATE_")}. Assignee: ${t.assignee?.full_name ?? "nobody"}.`,
+        "",
+        "Description:",
+        t.description || "(none)",
+        "",
+        "Acceptance criteria:",
+        t.acceptance_criteria || "(none written)",
+        "",
+        `Pull request: ${r.pull_request_url || "none linked yet"}`,
+        "",
+        "Recent timeline:",
+        ...r.timeline.slice(-10).map((e: any) => `- ${iso(e.created_at)}  ${e.kind}`),
+        "",
+        "Say whether the work appears to meet each acceptance criterion and what is still missing.",
+        "You can suggest an outcome, but the decision to approve belongs to the mentor.",
+        "The authoritative code review runs on GitHub, not here.",
+      ].join("\n");
+      return { messages: [{ role: "user" as const, content: { type: "text" as const, text } }] };
     }
   );
 
   return server;
 }
-
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
