@@ -6,7 +6,7 @@ import { tracker, call } from "./grpc.js";
 import { accessTokenFor } from "./identity-token.js";
 import { checkPat } from "./pat.js";
 import { z } from "zod";
-
+import { migrate } from "./migrate.js";
 // Who is calling, for this one request.
 interface Ctx {
   memberId: string;
@@ -385,6 +385,6 @@ const notAllowed = (_: express.Request, res: express.Response) => {
 };
 app.get("/mcp", notAllowed);
 app.delete("/mcp", notAllowed);
-
+await migrate();
 const port = Number(process.env.PORT ?? 3000);
 app.listen(port, () => console.log(`MCP server listening on http://localhost:${port}/mcp`));
