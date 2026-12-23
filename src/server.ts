@@ -4,7 +4,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { tracker, call } from "./grpc.js";
 import { accessTokenFor } from "./identity-token.js";
-import { checkPat } from "./pat.js";
+import { checkPat, countActive, createPat, listPats, MAX_ACTIVE_TOKENS, revokePat } from "./pat.js";
+import { refreshKeys, verifyToken } from "./keys.js";
 import { z } from "zod";
 import { migrate } from "./migrate.js";
 // Who is calling, for this one request.
@@ -386,5 +387,94 @@ const notAllowed = (_: express.Request, res: express.Response) => {
 app.get("/mcp", notAllowed);
 app.delete("/mcp", notAllowed);
 await migrate();
+await refreshKeys(); 
+// ---------- MCP access tokens (the settings page uses these, through the gateway) ----------
+
+const MCP_PUBLIC_URL = process.env.MCP_PUBLIC_URL ?? "http://localhost:3000/mcp";
+
+// Mentor is a per-project role that Tracker knows. Admins always count.
+async function isMentor(auth: { sub: string; isAdmin: boolean; token: string }, cid: string): Promise<boolean> {
+  if (auth.isAdmin) return true;
+  const headers = { authorization: `Bearer ${auth.token}`, "x-correlation-id": cid };
+  const projects: any = await call(tracker, "ListProjects", {}, headers);
+  for (const p of projects.projects) {
+    const r: any = await call(tracker, "ListProjectMembers", { project_key: p.key }, headers);
+    if (r.members.some((m: any) => m.member_id === auth.sub && m.role === "PROJECT_ROLE_MENTOR")) return true;
+  }
+  return false;
+}
+
+const tokenApi = express.Router();
+
+// Every route here needs a genuine access token from a signed-in person (not a bot).
+tokenApi.use(async (req, res, next) => {
+  const header = req.header("authorization") ?? "";
+  const raw = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+  const auth = raw ? await verifyToken(raw) : null;
+  if (!auth) {
+    res.status(401).json({ error: "Sign in required" });
+    return;
+  }
+  if (auth.isBot) {
+    res.status(403).json({ error: "Not allowed" });
+    return;
+  }
+  res.locals.auth = auth;
+  res.locals.cid = req.header("x-correlation-id") || randomUUID();
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
+
+// Turns a thrown error into a clean answer. The real cause is logged, never shown.
+const safe = (fn: (req: express.Request, res: express.Response) => Promise<unknown>) =>
+  (req: express.Request, res: express.Response) => {
+    fn(req, res).catch((err: any) => {
+      if (err instanceof z.ZodError) {
+        res.status(400).json({ error: err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") });
+      } else if (err?.code === 14) {
+        res.status(503).json({ error: "Another service is not available right now" });
+      } else {
+        console.error(`[${res.locals.cid}] token api error`, err);
+        res.status(500).json({ error: "Internal error" });
+      }
+    });
+  };
+
+tokenApi.get("/tokens", safe(async (_req, res) => {
+  res.json({ mcp_url: MCP_PUBLIC_URL, tokens: await listPats(res.locals.auth.sub) });
+}));
+
+tokenApi.post("/tokens", safe(async (req, res) => {
+  const auth = res.locals.auth;
+  const b = z.object({
+    name: z.string().trim().min(1).max(100),
+    days: z.number().int().min(1).max(365),
+    scopes: z.array(z.enum(["tasks:read", "tasks:write"])).min(1).max(2),
+  }).strict().parse(req.body);
+
+  if (!(await isMentor(auth, res.locals.cid))) {
+    res.status(403).json({ error: "Only mentors and admins can create MCP tokens" });
+    return;
+  }
+  if ((await countActive(auth.sub)) >= MAX_ACTIVE_TOKENS) {
+    res.status(409).json({ error: `You already have ${MAX_ACTIVE_TOKENS} active tokens. Revoke one first.` });
+    return;
+  }
+  const made = await createPat(auth.sub, b.name, [...new Set(b.scopes)], b.days);
+  console.log(`[${res.locals.cid}] member=${auth.sub} created token ${made.id}`);
+  res.status(201).json({ mcp_url: MCP_PUBLIC_URL, token: made.token, id: made.id, expires_at: made.expiresAt });
+}));
+
+tokenApi.delete("/tokens/:id", safe(async (req, res) => {
+  const id = z.string().uuid().parse(req.params.id);
+  if (!(await revokePat(res.locals.auth.sub, id))) {
+    res.status(404).json({ error: "Token not found" });
+    return;
+  }
+  console.log(`[${res.locals.cid}] member=${res.locals.auth.sub} revoked token ${id}`);
+  res.status(204).end();
+}));
+
+app.use("/api", tokenApi);// fine if Identity is down: the file cache is used
 const port = Number(process.env.PORT ?? 3000);
 app.listen(port, () => console.log(`MCP server listening on http://localhost:${port}/mcp`));

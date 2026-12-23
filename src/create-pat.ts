@@ -15,6 +15,6 @@ if (bad.length) {
   process.exit(1);
 }
 
-const token = await createPat(memberId, name, scopes, days);
+const {token} = await createPat(memberId, name, scopes, days);
 console.log("\nYour token (shown only once, copy it now):\n\n" + token + "\n");
 await pool.end();
